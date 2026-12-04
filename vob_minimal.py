@@ -574,6 +574,27 @@ def send_telegram_alert_bot(message):
     return None
 
 
+# ── 📐 New high-volume pivot on the ATM CE / PE leg → Alert Telegram ──────
+# Fires ONCE when a high-volume swing high/low first forms on the ATM option
+# leg. Pivots already on the chart when the app first sees a leg are seeded
+# silently (never replayed). Owner of detection: mios_v5.volume_points;
+# owner of wording + seed/diff rule: mios_v5.formation_alerts.
+FORMATION_ALERTS_DEFAULT = True
+
+
+def send_formation_alert(message):
+    """📐 Formation notes → the SECOND Telegram account (alert bot), with a
+    Discord copy. Falls back to the main bot when the alert bot is not
+    configured, so the note never vanishes because a secret is missing."""
+    if not TELEGRAM_ALERT_BOT_TOKEN or not TELEGRAM_ALERT_CHAT_ID:
+        return send_telegram_message_sync(message, force=True)
+    try:
+        send_discord_message(message, force=True)
+    except Exception:
+        pass
+    return send_telegram_alert_bot(message)
+
+
 def send_telegram_message_sync(message, force=False):
     # ROUTING — only ENTRY-TIER automated alerts reach the main Telegram bot;
     # every other automated alert (active or muted) is Discord-only and
@@ -5741,6 +5762,73 @@ def send_ltp_extreme_alert(leg_tag, ltp, day_high, day_low, spot, near_pct=10.0,
                                  class_limit=4, class_window=300, class_sleep=1800):
         return msg
     return None
+
+
+def _leg_hv_points(frame):
+    """High-volume pivots of one leg frame via the single owner
+    (`mios_v5.volume_points`). `confirmed_at` is rewritten from a bar index to
+    that bar's timestamp so the signature survives the frame being re-fetched
+    with a different number of rows."""
+    if frame is None or getattr(frame, 'empty', True) or len(frame) < 12:
+        return []
+    try:
+        from mios_v5.volume_points import defaults, high_volume_pivots
+        cfg = defaults()
+        pts = high_volume_pivots(
+            list(frame['high']), list(frame['low']), list(frame['close']),
+            list(frame['volume']) if 'volume' in frame.columns else None,
+            left=int(cfg['left']), right=int(cfg['right']),
+            filter_vol=float(cfg['filter_vol']))
+        if 'datetime' in frame.columns:
+            _dt = list(frame['datetime'])
+            for p in pts:
+                try:
+                    p['confirmed_at'] = str(_dt[int(p['confirmed_at'])])
+                except Exception:
+                    pass
+        return pts
+    except Exception:
+        return []
+
+
+def _notify_chart_formations():
+    """📐 Alert-bot note when a NEW high-volume pivot forms on the ATM CE/PE leg.
+
+    Reads the ATM leg frames the cycle already stored in `_atm_leg_dfs`. Seen
+    pivots are remembered PER LEG LABEL (e.g. 'ATM CE 25950'), so the first
+    time a leg is observed — app load, or the ATM strike shifting to a new
+    strike — its existing pivots are seeded silently; only pivots that form
+    afterwards alert, once each. No time-of-day gate: it sends whenever the leg
+    has bars (option candles only exist from 09:15)."""
+    try:
+        if not st.session_state.get('_formation_alerts_on', FORMATION_ALERTS_DEFAULT):
+            return
+        from mios_v5 import formation_alerts as _fa
+        legs = st.session_state.get('_atm_leg_dfs') or {}
+        seen = st.session_state.setdefault('_formation_seen', {})
+        for label, frame in list(legs.items()):
+            parts = str(label).split()
+            # exact ATM only (skip ATM±1/±2/±3)
+            if len(parts) != 3 or parts[0] != 'ATM' or parts[1] not in ('CE', 'PE'):
+                continue
+            chart = 'CALL' if parts[1] == 'CE' else 'PUT'
+            by_sig, order = {}, []
+            for pv in _leg_hv_points(frame):
+                sg = _fa.hvp_signature(pv, 2)
+                if sg is None:
+                    continue
+                order.append(sg)
+                by_sig[sg] = pv
+            key = f"hvp:{label}"
+            to_alert, updated = _fa.diff(order, seen.get(key))
+            seen[key] = updated
+            for sg in to_alert:
+                try:
+                    send_formation_alert(_fa.hvp_message(chart, label, by_sig[sg], 2))
+                except Exception:
+                    pass
+    except Exception:
+        pass  # an alert must never take the cycle down
 
 
 def send_ltp_vob_hvp_alert(leg_tag, vob_blocks, hvp, ltp, spot, cooldown_s=1800):
@@ -28329,6 +28417,12 @@ def _render_main_analyzer():
 
     st.sidebar.header("📊 Pivot Indicator Settings")
 
+    st.session_state["_formation_alerts_on"] = st.sidebar.checkbox(
+        "📐 HVP formation → Alert Telegram", value=FORMATION_ALERTS_DEFAULT,
+        help="A note to the alert bot when a new high-volume pivot forms on the "
+             "ATM Call or Put. Each pivot is sent once; pivots already on the "
+             "chart when the app loads are not re-announced.")
+
     show_pivots = st.sidebar.checkbox("Show Pivot Levels", value=True, help="Display Higher Timeframe Support/Resistance levels")
 
     if show_pivots:
@@ -29867,6 +29961,12 @@ def _render_main_analyzer():
                             'spot': _u,
                             'legs': _tg_legs,
                         }
+
+                        # 📐 New high-volume pivot on ATM CE/PE → Alert Telegram
+                        try:
+                            _notify_chart_formations()
+                        except Exception:
+                            pass
 
                         # ── 🧭 Composite Bias Engine — compute, render, alert ───
                         try:

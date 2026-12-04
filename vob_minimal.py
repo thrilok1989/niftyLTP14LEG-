@@ -305,6 +305,7 @@ _TELEGRAM_ENTRY_MARKERS = (
     'ZONE REVERSAL',        # CVD impulse + stable alignment flip at S/R
     'REVERSAL WARNING',     # Position Guardian: sudden opposite flow on an open trade
     'STAY PATIENT',         # Position Guardian: normal-noise hold (fear-dip) note
+    'Writing qty:',         # CALL CAPPING / PUT WRITING at S/R (carries written quantity)
 )
 
 
@@ -11173,6 +11174,16 @@ def send_capping_at_sr_alert(sa_result, underlying_price, proximity_pts=25, sr_p
       - PUT WRITING / CAPPING (support writing) → spot near a major SUPPORT
     Cooldown 30 min per strike."""
     def _e(v): return str(v).replace('&','&amp;').replace('<','&lt;').replace('>','&gt;')
+    def _q(v):
+        # Quantity formatter: 1,234,500 -> '12.3L' | 45,000 -> '45K' | 800 -> '800'
+        try:
+            v = float(v or 0)
+        except Exception:
+            v = 0.0
+        a = abs(v); sg = '-' if v < 0 else ''
+        if a >= 100000: return f"{sg}{a/100000:.2f}L"
+        if a >= 1000:   return f"{sg}{a/1000:.0f}K"
+        return f"{sg}{a:.0f}"
     if sa_result is None:
         return
     adf = sa_result.get('analysis_df')
@@ -11200,10 +11211,13 @@ def send_capping_at_sr_alert(sa_result, underlying_price, proximity_pts=25, sr_p
             if last and (now - last).total_seconds() < 1800:
                 continue
             vol_tag = "🔥 Vol Confirmed" if r.get('CE_Vol_High', False) else ""
-            oi_l = float(r.get('CE_OI', 0) or 0) / 100000
             msgs.append(
-                f"🟥 <b>CALL CAPPING ₹{strike:.0f}</b> "
-                f"{vol_tag} | OI {oi_l:.1f}L | Spot ₹{underlying_price:.0f} | {time_str}"
+                f"🟥 <b>CALL CAPPING ₹{strike:.0f}</b> {vol_tag}\n"
+                f"✍️ Writing qty: <b>{_q(r.get('CE_ChgOI', 0))}</b> "
+                f"({float(r.get('CE_ChgOI', 0) or 0):+,.0f}) | "
+                f"Vol qty: {_q(r.get('CE_Vol', 0))} | "
+                f"Total OI: {_q(r.get('CE_OI', 0))}\n"
+                f"Spot ₹{underlying_price:.0f} | {time_str}"
             )
             alerted[key] = now
     except Exception:
@@ -11225,10 +11239,13 @@ def send_capping_at_sr_alert(sa_result, underlying_price, proximity_pts=25, sr_p
             if last and (now - last).total_seconds() < 1800:
                 continue
             vol_tag = "🔥 Vol Confirmed" if r.get('PE_Vol_High', False) else ""
-            oi_l = float(r.get('PE_OI', 0) or 0) / 100000
             msgs.append(
-                f"🟩 <b>PUT WRITING ₹{strike:.0f}</b> "
-                f"{vol_tag} | OI {oi_l:.1f}L | Spot ₹{underlying_price:.0f} | {time_str}"
+                f"🟩 <b>PUT WRITING ₹{strike:.0f}</b> {vol_tag}\n"
+                f"✍️ Writing qty: <b>{_q(r.get('PE_ChgOI', 0))}</b> "
+                f"({float(r.get('PE_ChgOI', 0) or 0):+,.0f}) | "
+                f"Vol qty: {_q(r.get('PE_Vol', 0))} | "
+                f"Total OI: {_q(r.get('PE_OI', 0))}\n"
+                f"Spot ₹{underlying_price:.0f} | {time_str}"
             )
             alerted[key] = now
     except Exception:
